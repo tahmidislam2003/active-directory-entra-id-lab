@@ -66,7 +66,7 @@ Everything is free. Windows Server and Windows 11 are evaluation copies, and Ent
 | Path | What it is |
 |---|---|
 | `README.md` | This write-up |
-| `screenshots/` | Every screenshot referenced below, numbered in build order |
+| `screenshots/` | The screenshots shown in each step, numbered in build order |
 
 ---
 
@@ -84,6 +84,9 @@ Install-ADDSForest -DomainName "corp.tahmidislam.tech" -DomainNetbiosName "CORP"
 ```
 
 I named the domain `corp.tahmidislam.tech`, a subdomain of a domain I actually own, instead of something like `corp.local`. Microsoft recommends this. A `.local` name can't be verified in Entra, and putting AD on its own subdomain avoids split-brain DNS, where the same zone name has to be run separately inside and outside the network. I also set a DNS forwarder to OPNsense so the DC can look up internet names.
+
+![Get-ADDomain output](screenshots/01_domain-controller-promoted.png)
+*`Get-ADDomain` after promotion. DC01 holds all three domain-level FSMO roles (PDC Emulator, RID Master, Infrastructure Master), since it's the only DC.*
 
 ### 2. Structuring AD
 
@@ -105,6 +108,9 @@ corp.tahmidislam.tech
     ├── Computers   test-computer1
     └── Admins      tislam-adm (never synced)
 ```
+
+![OU structure](screenshots/02_ou-structure.png)
+*The `Lab` OU with Users, Groups, Computers, and Admins under it.*
 
 I created the groups and users with PowerShell loops, because 18 accounts is too many to click through by hand. Each user gets a `Department` and `Country`, and both end up mattering later. Department drives the dynamic group, and Country maps to the user's usage location in Entra, which licensing uses to decide which services are allowed in that country.
 
@@ -139,9 +145,15 @@ I edited the Default Domain Policy GPO (Computer Configuration → Policies → 
 
 Domain password policy only works from a GPO linked at the domain level. Linking it to an OU does nothing for domain accounts. If one group needs different rules, you use a Fine-Grained Password Policy.
 
+![net accounts output](screenshots/03_password-lockout-policy.png)
+*`net accounts` after `gpupdate /force` shows the new length, history, and lockout settings.*
+
 #### Domain join
 
 On the Windows 11 VM I pointed DNS at `10.10.10.10` (OPNsense's DHCP hands out itself as DNS, and it doesn't know `corp` exists), joined the domain with `CORP\tislam-adm`, moved the computer object into `Lab\Computers`, and signed in as `CORP\it1`.
+
+![whoami /groups](screenshots/04_it1-domain-login-whoami.png)
+*Signed in as `corp\it1`. `whoami /groups` shows `CORP\SG-IT` in the user's token.*
 
 ### 3. Entra tenant and Cloud Sync
 
@@ -152,6 +164,9 @@ I created the tenant with an Azure free account. Inside it I made two cloud-only
 
 Then I added `tahmidislam.tech` as a custom domain. Entra gave me a TXT record, I added it in Cloudflare, and Entra checked for it. That proves I own the domain, which is what allows `@tahmidislam.tech` usernames.
 
+![Custom domain verified](screenshots/05_custom-domain-verified.png)
+*`tahmidislam.tech` verified in Entra.*
+
 The Cloud Sync agent runs on DC01. It uses a gMSA (group managed service account, a service account whose password AD rotates automatically) to read AD, and it only makes outbound HTTPS connections to Microsoft. I scoped the sync to two OUs:
 
 ```
@@ -160,6 +175,15 @@ OU=Groups,OU=Lab,DC=corp,DC=tahmidislam,DC=tech
 ```
 
 Admins, computers, and built-in containers stay on-prem. Password hash sync is on, which syncs a hash of the AD password hash (not the password itself), so users sign into the cloud with their AD password. I tested with Provision on demand for `it1` before turning on the full sync.
+
+![Scoping filters](screenshots/06_cloud-sync-scoping-filters.png)
+*Sync limited to `Lab\Users` and `Lab\Groups`.*
+
+![All users synced](screenshots/07_all-users-synced.png)
+*All 18 lab users show On-premises sync = Yes. The other three are the cloud-only accounts (owner username blacked out).*
+
+![it1 signed into My Apps](screenshots/08_it1-myapps-signin.png)
+*it1 signed into `myapps.microsoft.com` with the password set in AD. That's password hash sync working.*
 
 ### 4. Licensing and Conditional Access
 
@@ -175,6 +199,12 @@ I created `DG-All-Lab-Users`, a dynamic group with this rule:
 
 Then I assigned the P2 license to the group instead of to individual users. Anyone whose Department matches joins the group and gets licensed. Nobody has to click anything. One catch: a cloud-only account with Department "IT" would match too. Adding `and (user.dirSyncEnabled -eq true)` would limit the group to synced users.
 
+![Dynamic group rule](screenshots/09_dynamic-group-rule.png)
+*The membership rule in the rule builder.*
+
+![Inherited license](screenshots/10_it1-inherited-license.png)
+*it1's P2 license says "Inherited (DG-All-Lab-Users)". It came from the group, not a direct assignment.*
+
 #### Conditional Access
 
 I turned off Security Defaults first, because the two can't run at the same time. Then I created three policies, each in Report-only mode first so I could check them before enforcing:
@@ -187,7 +217,19 @@ I turned off Security Defaults first, because the two can't run at the same time
 
 Conditional Access has no default deny. If no policy says block, the sign-in goes through. So the policies have to be written to block or challenge what you don't want, and when two policies apply, block wins.
 
+![CA01](screenshots/11_ca01-require-mfa.png)
+*CA01: all users and resources, require MFA, bg-admin excluded. Taken in Report-only before I switched it on.*
+
+![CA02](screenshots/12_ca02-block-legacy-auth.png)
+*CA02: blocks Exchange ActiveSync and Other clients.*
+
+![CA03](screenshots/13_ca03-block-outside-us.png)
+*CA03: blocks all locations, with the United States named location excluded in the Locations condition.*
+
 After switching all three to On, I signed in as `it1` and Entra forced MFA registration with no skip button. In the What If tool, a sign-in from a location Entra couldn't place hit both CA01 and CA03, and CA03 blocked it. CA02 is defense in depth, since Exchange Online already turned off basic auth in 2022, but other apps can still accept legacy clients.
+
+![MFA registration forced](screenshots/14_mfa-registration-forced.png)
+*With the policies on, it1 is forced into MFA registration.*
 
 ### 5. Privileged Identity Management (PIM)
 
@@ -202,9 +244,21 @@ I configured the User Administrator role like this:
 | Justification | Required |
 | Approval | Required, approver: Cloud Admin |
 
+![PIM role settings](screenshots/15_pim-user-admin-role-settings.png)
+*User Administrator role settings in PIM.*
+
 Then I made `it1` eligible and acted out a help desk request. (For a ticket that's only a password reset, Helpdesk Administrator or Password Administrator would be the tighter role. I used User Administrator because it's a common one to put behind PIM.) `it1` asked to activate the role with the reason "Reset password for hr3 - help desk ticket 1042," Cloud Admin approved it, and the role turned on for an hour. The audit log has the whole chain.
 
+![PIM approval](screenshots/16_pim-approval.png)
+*Cloud Admin approving it1's request.*
+
+![PIM audit log](screenshots/17_pim-audit-log.png)
+*PIM audit history: settings change, eligible assignment, approval, activation, each with who and when.*
+
 I did the same for my own admin account. `cloudadmin` is now eligible for Global Administrator instead of holding it permanently. Only the break-glass account (and the tenant owner account, see Trade-offs) keep a permanent assignment.
+
+![Global Admin active assignments](screenshots/18_pim-ga-active-assignments.png)
+*Cloud Admin holds Global Admin only while activated. Break-glass and owner are the permanent ones (usernames blacked out).*
 
 ### 6. Joiner / leaver test
 
@@ -214,9 +268,21 @@ This tests everything above at once, using one new user.
 
 I created `it7` in AD Users and Computers, then set Department to `IT` and Country to United States. Cloud Sync created the cloud account on its own, but Department didn't follow until I ran Provision on demand (see Problems I hit). After that, the dynamic group added it7 and the P2 license came from the group. I never assigned a license or edited it7 by hand in Entra.
 
+![it7 synced](screenshots/19_joiner-it7-synced.png)
+*it7 in Entra with Department IT and On-premises sync enabled.*
+
+![it7 licensed](screenshots/20_joiner-it7-licensed.png)
+*it7's P2 license, inherited from DG-All-Lab-Users.*
+
 #### Leaver
 
 I disabled `it7` in AD. On the next sync cycle, Entra flipped the account to disabled. Signing in as it7 failed, and the sign-in log recorded error `50057` ("user account is disabled").
+
+![it7 disabled in Entra](screenshots/21_leaver-it7-disabled-entra.png)
+*After the next sync, Account enabled = No.*
+
+![it7 sign-in log](screenshots/22_leaver-it7-signin-log.png)
+*`50126` is a mistyped password. `50057` is the disabled account. Conditional Access shows Not Applied because Entra stopped the sign-in before any policy ran (IPs blacked out).*
 
 HR only had to tell one person, the AD admin, and the cloud account went with it. If the cloud account had been made by hand, someone would have to remember to disable it separately, and that's how orphaned accounts happen.
 
@@ -231,130 +297,6 @@ The P2 trial wouldn't start. The Try button was greyed out until I filled in the
 I couldn't remove my own Global Admin. Once `cloudadmin` was eligible for Global Administrator, its old permanent assignment had to go, but not while I was signed in as `cloudadmin`. Entra blocks you from removing your own admin role. I signed in as the tenant owner account to do it.
 
 What If wanted more than a user. The Conditional Access What If tool wouldn't run until I also picked an app and a device platform. Picking only a user isn't enough.
-
----
-
-## Screenshots
-
-### Active Directory
-
-#### 1. Domain created
-![Domain promoted](screenshots/01_domain-controller-promoted.png)
-
-`Get-ADDomain` after promotion. The forest is `corp.tahmidislam.tech`, and DC01 holds all three domain-level FSMO roles (PDC Emulator, RID Master, Infrastructure Master), which makes sense since it's the only DC.
-
-#### 2. OU structure
-![OU structure](screenshots/02_ou-structure.png)
-
-`Lab` with Users, Groups, Computers, and Admins under it.
-
-#### 3. Password and lockout policy
-![Password policy](screenshots/03_password-lockout-policy.png)
-
-`net accounts` after `gpupdate /force`: minimum length 14, no expiration, 24 remembered passwords, lockout after 5 bad attempts for 15 minutes.
-
-#### 4. Domain user login
-![whoami](screenshots/04_it1-domain-login-whoami.png)
-
-Signed into the domain-joined workstation as `corp\it1`. `whoami /groups` shows `CORP\SG-IT` in the user's security token.
-
-### Entra tenant and Cloud Sync
-
-#### 5. Custom domain verified
-![Domain verified](screenshots/05_custom-domain-verified.png)
-
-`tahmidislam.tech` verified in Entra through a TXT record in Cloudflare DNS.
-
-#### 6. Scoping filters
-![Scoping filters](screenshots/06_cloud-sync-scoping-filters.png)
-
-Sync limited to `Lab\Users` and `Lab\Groups`. Admins and computers stay on-prem.
-
-#### 7. All users synced
-![All users](screenshots/07_all-users-synced.png)
-
-21 users: the 18 synced lab users, all with On-premises sync = Yes, plus the three cloud-only accounts. Owner username blacked out.
-
-#### 8. Cloud sign-in with the AD password
-![myapps](screenshots/08_it1-myapps-signin.png)
-
-it1 signed into `myapps.microsoft.com` with the same password set in AD. That's password hash sync working.
-
-### Licensing and Conditional Access
-
-#### 9. Dynamic group rule
-![Dynamic rule](screenshots/09_dynamic-group-rule.png)
-
-Built with the rule builder: department equals IT, HR, or Finance.
-
-#### 10. Inherited license
-![it1 license](screenshots/10_it1-inherited-license.png)
-
-it1's P2 license shows "Inherited (DG-All-Lab-Users)". It came from the group, not a direct assignment.
-
-#### 11. CA01: require MFA
-![CA01](screenshots/11_ca01-require-mfa.png)
-
-All users, all resources, require MFA, with bg-admin excluded. Taken in Report-only, before I switched it on.
-
-#### 12. CA02: block legacy authentication
-![CA02](screenshots/12_ca02-block-legacy-auth.png)
-
-Blocks Exchange ActiveSync and Other clients, the legacy protocols that can't do MFA.
-
-#### 13. CA03: block outside the US
-![CA03](screenshots/13_ca03-block-outside-us.png)
-
-Blocks all locations. The United States named location is excluded in the Locations condition, which this summary view doesn't show.
-
-#### 14. MFA enforced
-![MFA forced](screenshots/14_mfa-registration-forced.png)
-
-With the policies on, it1 is forced into MFA registration. There's no skip option anymore.
-
-### Privileged Identity Management
-
-#### 15. Role settings
-![PIM settings](screenshots/15_pim-user-admin-role-settings.png)
-
-User Administrator: 1 hour max, MFA on activation, justification required, approval by Cloud Admin.
-
-#### 16. Approval
-![Approval](screenshots/16_pim-approval.png)
-
-it1 asked for the role with the reason "Reset password for hr3 - help desk ticket 1042". Signed in as Cloud Admin, I approved it with a justification of my own.
-
-#### 17. Audit trail
-![PIM audit](screenshots/17_pim-audit-log.png)
-
-PIM audit history: the role settings change, the eligible assignment, the approval, and the activation, each with who did it and when.
-
-#### 18. Who holds Global Admin
-![GA active assignments](screenshots/18_pim-ga-active-assignments.png)
-
-Cloud Admin holds Global Admin only while activated through PIM. Break Glass Admin and the tenant owner account are the permanent ones. Their usernames are blacked out.
-
-### Joiner / leaver
-
-#### 19. Joiner synced
-![it7 synced](screenshots/19_joiner-it7-synced.png)
-
-it7 in Entra: Department IT, On-premises sync enabled, UPN `it7@tahmidislam.tech`.
-
-#### 20. Joiner licensed
-![it7 licensed](screenshots/20_joiner-it7-licensed.png)
-
-P2 inherited from DG-All-Lab-Users. I never assigned a license or edited it7 by hand in Entra.
-
-#### 21. Leaver disabled
-![it7 disabled in Entra](screenshots/21_leaver-it7-disabled-entra.png)
-
-After I disabled it7 in AD, the next sync set Account enabled = No in Entra.
-
-#### 22. Sign-in log
-![Sign-in log](screenshots/22_leaver-it7-signin-log.png)
-
-it7's failed sign-ins. `50126` is a mistyped password. `50057` is the one that matters: the account is disabled. Conditional Access shows "Not Applied" because Entra stopped the sign-in before any policy was evaluated. IP addresses blacked out.
 
 ---
 
